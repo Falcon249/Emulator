@@ -207,6 +207,29 @@ DWORD WINAPI lod(LPVOID) {
             detlog::write_status("FAILED", ERROR_ACCESS_DENIED, "module pin rejected");
             return 0;
         }
+        {
+            // luau_load DTC: flip the conditional jump to unconditional before
+            // Hyperion locks the image. RVA from offsets/client.hpp (0x24E5BC0).
+            HMODULE exe = GetModuleHandleA("RobloxPlayerBeta.exe");
+            if (exe) {
+                unsigned char* target = reinterpret_cast<unsigned char*>(exe) + 0x24E5BC0;
+                const unsigned char op = *target;
+                if (op == 0xEB) {
+                    detlog::trace("luau_load dtc: already patched");
+                } else if (op >= 0x70 && op <= 0x7F) {
+                    DWORD old = 0;
+                    if (VirtualProtect(target, 1, PAGE_EXECUTE_READWRITE, &old)) {
+                        *target = 0xEB;
+                        VirtualProtect(target, 1, old, &old);
+                        detlog::trace("luau_load dtc: patched");
+                    } else {
+                        detlog::trace_fmt("luau_load dtc: VirtualProtect failed gle=%lu", GetLastError());
+                    }
+                } else {
+                    detlog::trace_fmt("luau_load dtc: unexpected opcode 0x%02X", (unsigned)op);
+                }
+            }
+        }
         HMODULE mod = LoadLibraryW(p.c_str());
         if (!mod) {
             last_err = GetLastError();
