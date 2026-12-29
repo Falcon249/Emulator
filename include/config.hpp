@@ -11,7 +11,7 @@ namespace config {
 inline constexpr bool RAND_HWID = true;
 inline constexpr bool RAND_ID = true;
 inline constexpr bool LOAD_MODULE = true;
-inline constexpr bool STEALTH = true;
+inline constexpr bool STEALTH = false; // PEB hiding is a Hyperion 'Hidden Module' candidate
 inline constexpr bool MUX_WRITE = false;
 inline constexpr uint32_t SSL_WRITE_EX = 0;
 
