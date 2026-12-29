@@ -159,6 +159,34 @@ void collect_module_paths(std::vector<std::wstring>& out, bool& has_dir_mods) {
     out.insert(out.begin(), cfg_paths.begin(), cfg_paths.end());
 }
 
+// Locate Hyperion's RBX::Scanner::Scan entry by its prologue inside the
+// restored client .text. Returns nullptr when the signature is absent.
+unsigned char* find_yara_scan(unsigned char* exe) {
+    if (!exe) return nullptr;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(exe + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+    static const unsigned char kSig[] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xC0, 0x48,
+        0x8B, 0xDA, 0x8B, 0x51, 0x08, 0x48, 0x8B, 0x09
+    };
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (std::memcmp(sec[i].Name, ".text", 5) != 0) continue;
+        unsigned char* base = exe + sec[i].VirtualAddress;
+        const SIZE_T size = sec[i].Misc.VirtualSize;
+        if (size < sizeof(kSig)) return nullptr;
+        for (SIZE_T off = 0; off + sizeof(kSig) <= size; ++off) {
+            if (base[off] == kSig[0] && base[off + 1] == kSig[1] &&
+                std::memcmp(base + off, kSig, sizeof(kSig)) == 0)
+                return base + off;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
 DWORD WINAPI lod(LPVOID) {
     state::add_hidden_tid(GetCurrentThreadId());
     std::vector<std::wstring> paths;
@@ -209,10 +237,11 @@ DWORD WINAPI lod(LPVOID) {
         }
         {
             // luau_load DTC: flip the conditional jump to unconditional before
-            // Hyperion locks the image. RVA from offsets/client.hpp (0x24E5BC0).
+            // Hyperion locks the image. RVA from Module offsets/client.hpp
+            // (LuauLoadDtcPatch, 0x24E5F00 on 0.751.0.7511608).
             HMODULE exe = GetModuleHandleA("RobloxPlayerBeta.exe");
             if (exe) {
-                unsigned char* target = reinterpret_cast<unsigned char*>(exe) + 0x24E5BC0;
+                unsigned char* target = reinterpret_cast<unsigned char*>(exe) + 0x24E5F00;
                 const unsigned char op = *target;
                 if (op == 0xEB) {
                     detlog::trace("luau_load dtc: already patched");
@@ -232,24 +261,28 @@ DWORD WINAPI lod(LPVOID) {
         }
         {
             // RBX::Scanner::Scan (YARA) - stub it to return 0 (clean) so the
-            // Hyperion scanner never reaches the matcher. RVA 0x54A2850.
+            // Hyperion scanner never reaches the matcher. Located by prologue
+            // (40 53 48 83 EC 30 33 C0 48 8B DA 8B 51 08 48 8B 09) so build
+            // shifts do not need a new RVA.
             HMODULE exe = GetModuleHandleA("RobloxPlayerBeta.exe");
             if (exe) {
-                unsigned char* target = reinterpret_cast<unsigned char*>(exe) + 0x54A2850;
+                unsigned char* target = find_yara_scan(reinterpret_cast<unsigned char*>(exe));
                 static const unsigned char kStub[3] = { 0x33, 0xC0, 0xC3 }; // xor eax,eax; ret
-                if (target[0] == 0x33 && target[1] == 0xC0 && target[2] == 0xC3) {
+                if (!target) {
+                    detlog::trace("yara scan: signature not found");
+                } else if (target[0] == 0x33 && target[1] == 0xC0 && target[2] == 0xC3) {
                     detlog::trace("yara scan: already stubbed");
-                } else if (target[0] == 0x40 && target[1] == 0x53) {
+                } else {
                     DWORD old = 0;
                     if (VirtualProtect(target, sizeof(kStub), PAGE_EXECUTE_READWRITE, &old)) {
                         memcpy(target, kStub, sizeof(kStub));
                         VirtualProtect(target, sizeof(kStub), old, &old);
-                        detlog::trace("yara scan: stubbed to clean");
+                        detlog::trace_fmt("yara scan: stubbed to clean at rva 0x%llX",
+                            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target) -
+                                reinterpret_cast<uintptr_t>(exe)));
                     } else {
                         detlog::trace_fmt("yara scan: VirtualProtect failed gle=%lu", GetLastError());
                     }
-                } else {
-                    detlog::trace_fmt("yara scan: unexpected prologue %02X %02X", target[0], target[1]);
                 }
             }
         }
