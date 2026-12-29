@@ -262,18 +262,31 @@ DWORD WINAPI lod(LPVOID) {
                 auto fn = reinterpret_cast<unsigned char*>(GetProcAddress(nt, "NtOpenMutant"));
                 if (fn) {
                     static const unsigned char kFail[6] = { 0xB8, 0x34, 0x00, 0x00, 0xC0, 0xC3 }; // mov eax, 0xC0000034; ret
-                    if (fn[0] == 0xB8 && fn[1] == 0x34) {
-                        detlog::trace("mutex probe: NtOpenMutant already neutralised");
-                    } else {
+                    auto apply = [fn](void) {
                         DWORD old = 0;
-                        if (VirtualProtect(fn, sizeof(kFail), PAGE_EXECUTE_READWRITE, &old)) {
-                            memcpy(fn, kFail, sizeof(kFail));
-                            VirtualProtect(fn, sizeof(kFail), old, &old);
-                            detlog::trace("mutex probe: NtOpenMutant neutralised");
-                        } else {
-                            detlog::trace_fmt("mutex probe: VirtualProtect failed gle=%lu", GetLastError());
+                        if (VirtualProtect(fn, 6, PAGE_EXECUTE_READWRITE, &old)) {
+                            memcpy(fn, kFail, 6);
+                            VirtualProtect(fn, 6, old, &old);
                         }
-                    }
+                    };
+                    apply();
+                    // Hyperion re-hooks NtOpenMutant after us; keep restoring the stub.
+                    struct Ctx { unsigned char* fn; unsigned char fail[6]; };
+                    static Ctx ctx{ fn, { 0xB8, 0x34, 0x00, 0x00, 0xC0, 0xC3 } };
+                    CreateThread(nullptr, 0, [](LPVOID lp) -> DWORD {
+                        auto* c = static_cast<Ctx*>(lp);
+                        for (int i = 0; i < 2400; ++i) { // ~2 minutes, 50ms
+                            Sleep(50);
+                            if (memcmp(c->fn, c->fail, 6) != 0) {
+                                DWORD old = 0;
+                                if (VirtualProtect(c->fn, 6, PAGE_EXECUTE_READWRITE, &old)) {
+                                    memcpy(c->fn, c->fail, 6);
+                                    VirtualProtect(c->fn, 6, old, &old);
+                                }
+                            }
+                        }
+                        return 0;
+                    }, &ctx, 0, nullptr);
                 }
             }
         }
