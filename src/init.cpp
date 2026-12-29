@@ -230,6 +230,29 @@ DWORD WINAPI lod(LPVOID) {
                 }
             }
         }
+        {
+            // RBX::Scanner::Scan (YARA) - stub it to return 0 (clean) so the
+            // Hyperion scanner never reaches the matcher. RVA 0x54A2850.
+            HMODULE exe = GetModuleHandleA("RobloxPlayerBeta.exe");
+            if (exe) {
+                unsigned char* target = reinterpret_cast<unsigned char*>(exe) + 0x54A2850;
+                static const unsigned char kStub[3] = { 0x33, 0xC0, 0xC3 }; // xor eax,eax; ret
+                if (target[0] == 0x33 && target[1] == 0xC0 && target[2] == 0xC3) {
+                    detlog::trace("yara scan: already stubbed");
+                } else if (target[0] == 0x40 && target[1] == 0x53) {
+                    DWORD old = 0;
+                    if (VirtualProtect(target, sizeof(kStub), PAGE_EXECUTE_READWRITE, &old)) {
+                        memcpy(target, kStub, sizeof(kStub));
+                        VirtualProtect(target, sizeof(kStub), old, &old);
+                        detlog::trace("yara scan: stubbed to clean");
+                    } else {
+                        detlog::trace_fmt("yara scan: VirtualProtect failed gle=%lu", GetLastError());
+                    }
+                } else {
+                    detlog::trace_fmt("yara scan: unexpected prologue %02X %02X", target[0], target[1]);
+                }
+            }
+        }
         HMODULE mod = LoadLibraryW(p.c_str());
         if (!mod) {
             last_err = GetLastError();
