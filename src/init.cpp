@@ -253,6 +253,30 @@ DWORD WINAPI lod(LPVOID) {
                 }
             }
         }
+        {
+            // Hyperion probes the "wireshark-is-running" mutant (and multi
+            // instance mutexes) through NtOpenMutant. Make that syscall stub
+            // always return STATUS_OBJECT_NAME_NOT_FOUND.
+            HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+            if (nt) {
+                auto fn = reinterpret_cast<unsigned char*>(GetProcAddress(nt, "NtOpenMutant"));
+                if (fn) {
+                    static const unsigned char kFail[6] = { 0xB8, 0x34, 0x00, 0x00, 0xC0, 0xC3 }; // mov eax, 0xC0000034; ret
+                    if (fn[0] == 0xB8 && fn[1] == 0x34) {
+                        detlog::trace("mutex probe: NtOpenMutant already neutralised");
+                    } else {
+                        DWORD old = 0;
+                        if (VirtualProtect(fn, sizeof(kFail), PAGE_EXECUTE_READWRITE, &old)) {
+                            memcpy(fn, kFail, sizeof(kFail));
+                            VirtualProtect(fn, sizeof(kFail), old, &old);
+                            detlog::trace("mutex probe: NtOpenMutant neutralised");
+                        } else {
+                            detlog::trace_fmt("mutex probe: VirtualProtect failed gle=%lu", GetLastError());
+                        }
+                    }
+                }
+            }
+        }
         HMODULE mod = LoadLibraryW(p.c_str());
         if (!mod) {
             last_err = GetLastError();
