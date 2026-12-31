@@ -28,7 +28,6 @@
 #include <vector>
 
 #include "rblx_fault_ipc.h"
-#include "driver/rblx_kdrv_ioctl.h"
 
 namespace fs = std::filesystem;
 
@@ -589,7 +588,6 @@ static bool dump_via_pic_stub(DWORD pid,
                               std::uint32_t size,
                               const fs::path& stub_dll,
                               bool enable_exec_fault,
-                              bool use_kdrv_apc,
                               DumpStats& stats,
                               std::vector<std::uint8_t>& out_image,
                               std::string& out_err) {
@@ -730,66 +728,7 @@ static bool dump_via_pic_stub(DWORD pid,
     std::reverse(tids.begin(), tids.end());
     const std::size_t max_try = std::min<std::size_t>(tids.size(), 32);
 
-    if (use_kdrv_apc) {
-        HandleGuard drv(CreateFileW(
-            RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (drv) {
-            params.use_nt_continue = 0;
-            WriteProcessMemory(proc.handle, reinterpret_cast<LPVOID>(remote_params), &params, sizeof(params), &wr);
-            std::cout << "[*] Queuing kernel user-mode APC across " << tids.size() << " threads..." << std::endl;
-            for (DWORD tid : tids) {
-                RblxQueueApcReq apc_req{};
-                apc_req.tid = tid;
-                apc_req.normal_routine = remote_stub + entry_offset;
-                apc_req.normal_context = remote_params;
-                DWORD ret_b = 0;
-                DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC),
-                                &apc_req, sizeof(apc_req), nullptr, 0, &ret_b, nullptr);
-            }
-            for (int ms = 0; ms < 2000; ms += 25) {
-                if (hdr->status != static_cast<std::uint32_t>(rbx_fault::DumpStatus::Pending)) {
-                    started = true;
-                    break;
-                }
-                Sleep(25);
-            }
-            if (!started) {
-                std::uint64_t flag_val = 0;
-                SIZE_T rd = 0;
-                if (ReadProcessMemory(proc.handle,
-                                      reinterpret_cast<LPCVOID>(remote_params + offsetof(rbx_fault::PicStubParams, probe_fault_flag)),
-                                      &flag_val, sizeof(flag_val), &rd) &&
-                    flag_val == 0x1337) {
-                    entered_stub = true;
-                } else {
-                    // Diagnostic: test if a signed MEM_IMAGE APC (kernel32!SetEvent) is delivered
-                    HandleGuard test_evt(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-                    HANDLE dup_evt = nullptr;
-                    if (test_evt && DuplicateHandle(GetCurrentProcess(), test_evt.handle, proc.handle, &dup_evt, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-                        auto fn_set_event = reinterpret_cast<std::uint64_t>(GetProcAddress(k32, "SetEvent"));
-                        for (DWORD tid : tids) {
-                            RblxQueueApcReq apc_req{};
-                            apc_req.tid = tid;
-                            apc_req.normal_routine = fn_set_event;
-                            apc_req.normal_context = reinterpret_cast<std::uint64_t>(dup_evt);
-                            DWORD ret_b = 0;
-                            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC),
-                                            &apc_req, sizeof(apc_req), nullptr, 0, &ret_b, nullptr);
-                        }
-                        if (WaitForSingleObject(test_evt.handle, 1000) == WAIT_OBJECT_0) {
-                            std::cout << "[diag] MEM_IMAGE APC (SetEvent) FIRED -> unbacked RWX was blocked, MEM_IMAGE works!" << std::endl;
-                        } else {
-                            std::cout << "[diag] MEM_IMAGE APC (SetEvent) did NOT fire -> threads not alertable or APCs blocked." << std::endl;
-                        }
-                    } else {
-                        std::cout << "[diag] DuplicateHandle failed: " << last_error_str() << std::endl;
-                    }
-                }
-            }
-        }
-    }
-
-    for (std::size_t ti = 0; ti < max_try && !started && !use_kdrv_apc; ++ti) {
+    for (std::size_t ti = 0; ti < max_try && !started; ++ti) {
         DWORD tid = tids[ti];
         HandleGuard th(OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid));
         if (!th) continue;
@@ -1163,196 +1102,9 @@ static void print_usage() {
               << "  --module <name>   Target module to dump (default: main process exe, e.g. RobloxPlayerBeta.dll)\n"
               << "  --out <dir>       Output directory (default: dump_out)\n"
               << "  --agent <dll>     Path to rblx_fault_agent.dll (default: next to exe)\n"
-              << "  --kdrv            Use kernel driver (\\\\.\\RblxDumpDrv via kdmapper)\n"
-              << "  --unload-kdrv     Unload/detach \\\\.\\RblxDumpDrv device & symlink\n"
               << "  --external-only   Skip in-process page-fault agent; use VirtualProtectEx + RPM\n"
               << "  --no-pe           Skip writing reconstructed PE binary\n"
               << "  --no-instances    Skip live memory instance vtable scan\n";
-}
-
-static bool touch_pages_via_mem_image_apc(DWORD pid,
-                                          std::uintptr_t base,
-                                          std::uint32_t size,
-                                          std::string& out_err) {
-    HandleGuard drv(CreateFileW(
-        RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!drv) {
-        out_err = "Failed to open kernel driver: " + last_error_str();
-        return false;
-    }
-
-    HandleGuard proc(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE, FALSE, pid));
-    if (!proc) {
-        out_err = "OpenProcess(QUERY|DUP_HANDLE) failed: " + last_error_str();
-        return false;
-    }
-
-    HandleGuard snap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-    if (!snap) {
-        out_err = "CreateToolhelp32Snapshot(SNAPTHREAD) failed: " + last_error_str();
-        return false;
-    }
-
-    std::vector<DWORD> tids;
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    if (Thread32First(snap.handle, &te)) {
-        do {
-            if (te.th32OwnerProcessID == pid) tids.push_back(te.th32ThreadID);
-        } while (Thread32Next(snap.handle, &te));
-    }
-    if (tids.empty()) {
-        out_err = "No threads in target PID";
-        return false;
-    }
-
-    HandleGuard evt(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    HANDLE dup_evt = nullptr;
-    if (!evt || !DuplicateHandle(GetCurrentProcess(), evt.handle, proc.handle, &dup_evt, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        out_err = "DuplicateHandle(event) failed: " + last_error_str();
-        return false;
-    }
-
-    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    const auto fn_set_event = reinterpret_cast<std::uint64_t>(GetProcAddress(k32, "SetEvent"));
-    const auto fn_is_bad_read = reinterpret_cast<std::uint64_t>(GetProcAddress(k32, "IsBadReadPtr"));
-
-    // 1. Find an alertable thread using binary-grouped SetEvent APCs
-    DWORD alertable_tid = 0;
-    std::size_t lo = 0, hi = tids.size();
-    while (lo < hi) {
-        if (lo + 1 == hi) {
-            ResetEvent(evt.handle);
-            RblxQueueApcReq req{tids[lo], fn_set_event, reinterpret_cast<std::uint64_t>(dup_evt), 0};
-            DWORD rb = 0;
-            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &req, sizeof(req), nullptr, 0, &rb, nullptr);
-            if (WaitForSingleObject(evt.handle, 250) == WAIT_OBJECT_0) {
-                alertable_tid = tids[lo];
-            }
-            break;
-        }
-        std::size_t mid = lo + (hi - lo) / 2;
-        ResetEvent(evt.handle);
-        for (std::size_t i = lo; i < mid; ++i) {
-            RblxQueueApcReq req{tids[i], fn_set_event, reinterpret_cast<std::uint64_t>(dup_evt), 0};
-            DWORD rb = 0;
-            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &req, sizeof(req), nullptr, 0, &rb, nullptr);
-        }
-        if (WaitForSingleObject(evt.handle, 200) == WAIT_OBJECT_0) {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-
-    if (alertable_tid == 0) {
-        out_err = "No alertable thread found for MEM_IMAGE APC";
-        return false;
-    }
-
-    // 2. Collect all PAGE_NOACCESS / PAGE_GUARD committed pages
-    std::vector<std::uintptr_t> guarded_pages;
-    std::uintptr_t cursor = base;
-    const std::uintptr_t end = base + size;
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQueryEx(proc.handle, reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi))) {
-            cursor += rbx_fault::kPageSize;
-            continue;
-        }
-        std::uintptr_t region_end = std::min(end, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
-        if (mbi.State == MEM_COMMIT && ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)) {
-            for (std::uintptr_t p = cursor; p < region_end; p += rbx_fault::kPageSize) {
-                guarded_pages.push_back(p);
-            }
-        }
-        cursor = region_end;
-    }
-
-    std::cout << "[*] Found alertable TID " << alertable_tid << " | Touching "
-              << guarded_pages.size() << " guarded pages via MEM_IMAGE APC (IsBadReadPtr)..." << std::endl;
-
-    constexpr std::size_t kBatch = 512;
-    for (std::size_t i = 0; i < guarded_pages.size(); i += kBatch) {
-        std::size_t batch_end = std::min(guarded_pages.size(), i + kBatch);
-        ResetEvent(evt.handle);
-        for (std::size_t j = i; j < batch_end; ++j) {
-            RblxQueueApcReq req{alertable_tid, fn_is_bad_read, static_cast<std::uint64_t>(guarded_pages[j]), 1ULL};
-            DWORD rb = 0;
-            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &req, sizeof(req), nullptr, 0, &rb, nullptr);
-        }
-        RblxQueueApcReq done_req{alertable_tid, fn_set_event, reinterpret_cast<std::uint64_t>(dup_evt), 0};
-        DWORD rb = 0;
-        DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &done_req, sizeof(done_req), nullptr, 0, &rb, nullptr);
-        if (WaitForSingleObject(evt.handle, 3000) != WAIT_OBJECT_0) {
-            out_err = "MEM_IMAGE APC batch timed out at " + std::to_string(i) + "/" + std::to_string(guarded_pages.size());
-            return false;
-        }
-        if ((batch_end % 4096) == 0 || batch_end == guarded_pages.size()) {
-            std::cout << "\r[*] MEM_IMAGE APC faulted: " << batch_end << "/" << guarded_pages.size() << std::flush;
-        }
-    }
-    if (!guarded_pages.empty()) std::cout << "\n";
-    return true;
-}
-
-static bool dump_via_kdrv(DWORD pid,
-                          std::uintptr_t base,
-                          std::uint32_t size,
-                          DumpStats& stats,
-                          std::vector<std::uint8_t>& out_image,
-                          std::string& out_err) {
-    HandleGuard drv(CreateFileW(
-        RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!drv) {
-        out_err = "CreateFileW(\\\\.\\RblxDumpDrv) failed: " + last_error_str();
-        return false;
-    }
-
-    RblxPingOut ping{};
-    DWORD bytes = 0;
-    if (!DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_PING), nullptr, 0, &ping, sizeof(ping), &bytes, nullptr) ||
-        ping.magic != 0x5242584B) {
-        out_err = "Kernel driver ping failed: " + last_error_str();
-        return false;
-    }
-
-    out_image.assign(size, 0);
-    stats = DumpStats{};
-    const std::uint32_t total_pages =
-        static_cast<std::uint32_t>((static_cast<std::size_t>(size) + rbx_fault::kPageSize - 1) / rbx_fault::kPageSize);
-
-    RblxDumpPageResp resp{};
-    for (std::uint32_t idx = 0; idx < total_pages; ++idx) {
-        const std::size_t offset = static_cast<std::size_t>(idx) * rbx_fault::kPageSize;
-        const std::uint32_t step = static_cast<std::uint32_t>(
-            std::min<std::size_t>(rbx_fault::kPageSize, size - offset));
-
-        RblxDumpPageReq req{};
-        req.pid = pid;
-        req.page_va = static_cast<unsigned long long>(base + offset);
-        req.size = step;
-        req.allow_unprotect = 1;
-
-        DWORD ret_bytes = 0;
-        if (DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_DUMP_PAGE), &req, sizeof(req), &resp, sizeof(resp), &ret_bytes, nullptr) &&
-            resp.bytes_read > 0) {
-            std::memcpy(out_image.data() + offset, resp.data, std::min<std::size_t>(step, resp.bytes_read));
-            if (resp.status_tag == 0) {
-                ++stats.direct;
-            } else {
-                ++stats.unprotected;
-            }
-        } else {
-            ++stats.failed;
-        }
-
-        if ((idx % 4096) == 0 && idx > 0) {
-            std::cout << "\r[*] Kernel dumping pages: " << idx << "/" << total_pages << std::flush;
-        }
-    }
-    if (total_pages >= 4096) std::cout << "\n";
-    return true;
 }
 
 static std::vector<InstanceCandidate> scan_live_instances(
@@ -1667,8 +1419,6 @@ int main(int argc, char* argv[]) {
     fs::path stub_dll = exe_dir.empty() ? fs::path("rblx_pic_stub.dll") : (exe_dir / "rblx_pic_stub.dll");
     fs::path agent_dll = exe_dir.empty() ? fs::path("rblx_fault_agent.dll") : (exe_dir / "rblx_fault_agent.dll");
     bool external_only = false;
-    bool use_kdrv = false;
-    bool unload_kdrv = false;
     bool write_pe = true;
     bool scan_instances = true;
 
@@ -1684,10 +1434,6 @@ int main(int argc, char* argv[]) {
             out_dir = argv[++i];
         } else if (arg == "--agent" && i + 1 < argc) {
             agent_dll = argv[++i];
-        } else if (arg == "--kdrv") {
-            use_kdrv = true;
-        } else if (arg == "--unload-kdrv") {
-            unload_kdrv = true;
         } else if (arg == "--external-only") {
             external_only = true;
         } else if (arg == "--no-pe") {
@@ -1698,22 +1444,6 @@ int main(int argc, char* argv[]) {
             print_usage();
             return 0;
         }
-    }
-
-    if (unload_kdrv) {
-        HandleGuard drv(CreateFileW(
-            RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (!drv) {
-            std::cerr << "[!] Failed to open " << "\\\\.\\RblxDumpDrv" << ": " << last_error_str() << "\n";
-            return 1;
-        }
-        DWORD ret_b = 0;
-        if (!DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_UNLOAD), nullptr, 0, nullptr, 0, &ret_b, nullptr)) {
-            std::cerr << "[!] IOCTL_RBLX_UNLOAD failed: " << last_error_str() << "\n";
-            return 1;
-        }
-        std::cout << "[+] Unloaded \\\\.\\RblxDumpDrv device and driver object cleanly.\n";
-        return 0;
     }
 
     std::optional<DWORD> pid = explicit_pid ? explicit_pid : find_process_by_name(proc_name);
@@ -1766,26 +1496,9 @@ int main(int argc, char* argv[]) {
     DumpStats stats{};
     std::vector<std::uint8_t> image;
 
-    if (use_kdrv) {
-        std::string touch_err;
-        if (touch_pages_via_mem_image_apc(*pid, main_mod->base, main_mod->size, touch_err)) {
-            std::cout << "[+] MEM_IMAGE APC page-fault touch completed.\n";
-        } else {
-            std::cerr << "[!] MEM_IMAGE APC touch skipped (" << touch_err << ")\n";
-        }
-
-        std::string kdrv_err;
-        if (dump_via_kdrv(*pid, main_mod->base, main_mod->size, stats, image, kdrv_err)) {
-            std::cout << "[+] Kernel driver dump completed.\n";
-        } else {
-            std::cerr << "[!] Kernel driver unavailable (" << kdrv_err
-                      << "); falling back...\n";
-        }
-    }
-
     if (image.empty() && !external_only) {
         std::string stub_err;
-        if (dump_via_pic_stub(*pid, main_mod->base, main_mod->size, stub_dll, true, false, stats, image, stub_err)) {
+        if (dump_via_pic_stub(*pid, main_mod->base, main_mod->size, stub_dll, true, stats, image, stub_err)) {
             std::cout << "[+] In-process PIC page-fault stub completed.\n";
         } else {
             std::cerr << "[!] PIC stub unavailable (" << stub_err << "); trying DLL agent...\n";

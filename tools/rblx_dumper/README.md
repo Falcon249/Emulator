@@ -32,10 +32,10 @@ Or fast mode (skip `INT3` branch trap recovery):
 
 ## Live Usage (`rblx_dumper.exe` + `decrypt_rbx.exe`)
 
-While Roblox is running (requires `rblx_kdrv.sys` when using `--kdrv`):
+While Roblox is running:
 
 ```powershell
-.\out\rblx_dumper.exe --kdrv
-.\out\rblx_dumper.exe --kdrv --module RobloxPlayerBeta.dll
+.\out\rblx_dumper.exe
+.\out\rblx_dumper.exe --module RobloxPlayerBeta.dll
 .\out\decrypt_rbx.exe
 ```
